@@ -21,6 +21,9 @@ _PAGE_OBSERVER_SCRIPT = _SCRIPT_PATH.read_text(encoding="utf-8")
 _ALLOWED_EVENT_TYPES = frozenset(
     {
         EventType.CLICK,
+        EventType.DBLCLICK,
+        EventType.RIGHT_CLICK,
+        EventType.DRAG,
         EventType.INPUT,
         EventType.CHANGE,
         EventType.SUBMIT,
@@ -78,6 +81,10 @@ class PageObserver:
         frame_url = raw.get("frame_url")
         if isinstance(frame_url, str) and frame_url:
             payload_dict.setdefault("url", frame_url)
+            payload_dict.setdefault("frame_url", frame_url)
+        frame_name = raw.get("frame_name")
+        if isinstance(frame_name, str) and frame_name:
+            payload_dict["frame_name"] = frame_name
         if "is_main_frame" in raw:
             payload_dict["is_main_frame"] = bool(raw["is_main_frame"])
 

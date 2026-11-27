@@ -27,11 +27,29 @@
     "ArrowDown",
     "ArrowLeft",
     "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
   ]);
   const INTERACTIVE_SELECTOR =
-    'a, button, input, select, textarea, summary, label, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [aria-haspopup], [tabindex]';
+    'a, button, input, select, textarea, summary, label, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="slider"], [aria-haspopup], [tabindex]';
+  const HOVERABLE_EXTRA_SELECTOR =
+    '[title], [aria-describedby], [data-tooltip], [data-bs-toggle], [data-toggle], [draggable="true"]';
   const NOTABLE_MUTATION_SELECTOR =
     'h1, h2, h3, [role="alert"], [role="status"], [role="dialog"], dialog, .toast, .alert, .error, .modal';
+  const DRAG_CURSORS = new Set([
+    "grab",
+    "grabbing",
+    "move",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "col-resize",
+    "row-resize",
+    "all-scroll",
+  ]);
 
   function send(eventType, target, payload) {
     try {
@@ -41,6 +59,7 @@
         target: target || {},
         payload: payload || {},
         frame_url: window.location ? window.location.href : "",
+        frame_name: window.name || "",
         is_main_frame: window === window.top,
       });
     } catch (_) {
@@ -149,6 +168,23 @@
     return el;
   }
 
+  function resolveHoverElement(event) {
+    const el = resolveElement(event, true);
+    if (!el) return null;
+    if (el.matches && el.matches(INTERACTIVE_SELECTOR)) return el;
+    if (typeof el.closest === "function") {
+      const extra = el.closest(HOVERABLE_EXTRA_SELECTOR);
+      if (extra) return extra;
+    }
+    try {
+      const cursor = window.getComputedStyle(el).cursor;
+      if (cursor === "pointer" || DRAG_CURSORS.has(cursor)) return el;
+    } catch (_) {
+      // Ignore style read failures.
+    }
+    return null;
+  }
+
   function extractTarget(el) {
     if (!el || el.nodeType !== 1) return {};
     const sensitive = isSensitiveElement(el);
@@ -217,6 +253,206 @@
     send("input", item.target, item.payload);
   }
 
+  // --- Debounced scroll (window + scrollable containers) & wheel fallback ---
+  let pendingScroll = null;
+  let pendingScrollTimer = null;
+  let lastWindowScroll = {
+    x: Math.round(window.scrollX || 0),
+    y: Math.round(window.scrollY || 0),
+  };
+  const lastElementScroll = new WeakMap();
+  let lastNativeScrollAt = 0;
+
+  let pendingWheel = null;
+  let pendingWheelTimer = null;
+
+  function flushPendingScroll() {
+    if (pendingScrollTimer !== null) {
+      clearTimeout(pendingScrollTimer);
+      pendingScrollTimer = null;
+    }
+    if (!pendingScroll) return;
+    const item = pendingScroll;
+    pendingScroll = null;
+    if (item.deltaX === 0 && item.deltaY === 0) return;
+    send("scroll", item.target, {
+      scroll_x: item.scrollX,
+      scroll_y: item.scrollY,
+      delta_x: item.deltaX,
+      delta_y: item.deltaY,
+      target_kind: item.targetKind,
+      scroll_kind: "scroll",
+      scroll_width: item.scrollWidth,
+      scroll_height: item.scrollHeight,
+      client_width: item.clientWidth,
+      client_height: item.clientHeight,
+      is_trusted: item.isTrusted,
+    });
+  }
+
+  function flushPendingWheel() {
+    if (pendingWheelTimer !== null) {
+      clearTimeout(pendingWheelTimer);
+      pendingWheelTimer = null;
+    }
+    if (!pendingWheel) return;
+    const item = pendingWheel;
+    pendingWheel = null;
+    // Skip wheel fallback if a native scroll already handled this wheel gesture.
+    if (lastNativeScrollAt >= item.startedAt - 20) return;
+    if (Math.abs(item.deltaX) < 4 && Math.abs(item.deltaY) < 4) return;
+    send("scroll", item.target, {
+      scroll_x: Math.round(window.scrollX || 0),
+      scroll_y: Math.round(window.scrollY || 0),
+      delta_x: Math.round(item.deltaX),
+      delta_y: Math.round(item.deltaY),
+      x: Math.round(item.x),
+      y: Math.round(item.y),
+      target_kind: item.targetKind,
+      scroll_kind: "wheel",
+      is_trusted: item.isTrusted,
+    });
+  }
+
+  function flushAllPending() {
+    flushPendingInput();
+    flushPendingScroll();
+    flushPendingWheel();
+  }
+
+  function isWindowScrollTarget(node) {
+    return (
+      !node ||
+      node === window ||
+      node === document ||
+      node === document.documentElement ||
+      node === document.body
+    );
+  }
+
+  window.addEventListener(
+    "scroll",
+    (event) => {
+      lastNativeScrollAt = Date.now();
+      const rawTarget = event.target;
+      const isWin = isWindowScrollTarget(rawTarget);
+      const key = isWin ? window : rawTarget;
+
+      if (pendingScroll && pendingScroll.key !== key) {
+        flushPendingScroll();
+      }
+
+      let scrollX = 0;
+      let scrollY = 0;
+      let prevX = 0;
+      let prevY = 0;
+      let scrollWidth = 0;
+      let scrollHeight = 0;
+      let clientWidth = 0;
+      let clientHeight = 0;
+      let targetObj = { tag: "window" };
+      let targetKind = "window";
+
+      if (isWin) {
+        scrollX = Math.round(window.scrollX || document.documentElement.scrollLeft || 0);
+        scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+        prevX = lastWindowScroll.x;
+        prevY = lastWindowScroll.y;
+        lastWindowScroll = { x: scrollX, y: scrollY };
+        const docEl = document.documentElement || document.body;
+        scrollWidth = docEl ? Math.round(docEl.scrollWidth || 0) : 0;
+        scrollHeight = docEl ? Math.round(docEl.scrollHeight || 0) : 0;
+        clientWidth = Math.round(window.innerWidth || 0);
+        clientHeight = Math.round(window.innerHeight || 0);
+      } else if (rawTarget && rawTarget.nodeType === 1) {
+        scrollX = Math.round(rawTarget.scrollLeft || 0);
+        scrollY = Math.round(rawTarget.scrollTop || 0);
+        const prev = lastElementScroll.get(rawTarget) || { x: 0, y: 0 };
+        prevX = prev.x;
+        prevY = prev.y;
+        lastElementScroll.set(rawTarget, { x: scrollX, y: scrollY });
+        scrollWidth = Math.round(rawTarget.scrollWidth || 0);
+        scrollHeight = Math.round(rawTarget.scrollHeight || 0);
+        clientWidth = Math.round(rawTarget.clientWidth || 0);
+        clientHeight = Math.round(rawTarget.clientHeight || 0);
+        targetObj = extractTarget(rawTarget);
+        targetKind = "element";
+      } else {
+        return;
+      }
+
+      const stepDx = scrollX - prevX;
+      const stepDy = scrollY - prevY;
+      if (pendingScroll && pendingScroll.key === key) {
+        pendingScroll.scrollX = scrollX;
+        pendingScroll.scrollY = scrollY;
+        pendingScroll.deltaX += stepDx;
+        pendingScroll.deltaY += stepDy;
+        pendingScroll.scrollWidth = scrollWidth;
+        pendingScroll.scrollHeight = scrollHeight;
+        pendingScroll.clientWidth = clientWidth;
+        pendingScroll.clientHeight = clientHeight;
+        pendingScroll.isTrusted = pendingScroll.isTrusted || Boolean(event.isTrusted);
+      } else {
+        pendingScroll = {
+          key,
+          target: targetObj,
+          targetKind,
+          scrollX,
+          scrollY,
+          deltaX: stepDx,
+          deltaY: stepDy,
+          scrollWidth,
+          scrollHeight,
+          clientWidth,
+          clientHeight,
+          isTrusted: Boolean(event.isTrusted),
+        };
+      }
+
+      if (pendingScrollTimer !== null) clearTimeout(pendingScrollTimer);
+      pendingScrollTimer = setTimeout(flushPendingScroll, 220);
+    },
+    { passive: true, capture: true }
+  );
+
+  window.addEventListener(
+    "wheel",
+    (event) => {
+      const dx = Number(event.deltaX) || 0;
+      const dy = Number(event.deltaY) || 0;
+      if (dx === 0 && dy === 0) return;
+      const el = resolveElement(event, false);
+      const isWin = !el || isWindowScrollTarget(el);
+      const key = isWin ? window : el;
+      if (pendingWheel && pendingWheel.key !== key) {
+        flushPendingWheel();
+      }
+      if (pendingWheel && pendingWheel.key === key) {
+        pendingWheel.deltaX += dx;
+        pendingWheel.deltaY += dy;
+        pendingWheel.x = event.clientX;
+        pendingWheel.y = event.clientY;
+        pendingWheel.isTrusted = pendingWheel.isTrusted || Boolean(event.isTrusted);
+      } else {
+        pendingWheel = {
+          key,
+          startedAt: Date.now(),
+          target: isWin ? { tag: "window" } : extractTarget(el),
+          targetKind: isWin ? "window" : "element",
+          deltaX: dx,
+          deltaY: dy,
+          x: event.clientX,
+          y: event.clientY,
+          isTrusted: Boolean(event.isTrusted),
+        };
+      }
+      if (pendingWheelTimer !== null) clearTimeout(pendingWheelTimer);
+      pendingWheelTimer = setTimeout(flushPendingWheel, 260);
+    },
+    { passive: true, capture: true }
+  );
+
   document.addEventListener(
     "input",
     (event) => {
@@ -245,15 +481,212 @@
     true
   );
 
-  // --- Click ---
+  // --- Drag & Drop (HTML5 dragstart/drop + pointer drag for sliders/sortable/canvas) ---
+  let html5Drag = null;
+  let pointerDrag = null;
+  let lastDragEndAt = 0;
+
+  function isDraggableHint(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.draggable || el.getAttribute("draggable") === "true") return true;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "canvas") return true;
+    if (tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "range") return true;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (role === "slider" || role === "scrollbar" || role === "separator") return true;
+    try {
+      const cursor = window.getComputedStyle(el).cursor;
+      if (DRAG_CURSORS.has(cursor)) return true;
+    } catch (_) {
+      // Ignore style read errors.
+    }
+    return false;
+  }
+
+  document.addEventListener(
+    "dragstart",
+    (event) => {
+      flushAllPending();
+      const el = resolveElement(event, false);
+      if (!el) return;
+      html5Drag = {
+        el,
+        target: extractTarget(el),
+        startX: Math.round(event.clientX),
+        startY: Math.round(event.clientY),
+        isTrusted: Boolean(event.isTrusted),
+      };
+      pointerDrag = null;
+    },
+    true
+  );
+
+  document.addEventListener(
+    "drop",
+    (event) => {
+      if (!html5Drag) return;
+      const dropEl = resolveElement(event, false);
+      const source = html5Drag;
+      html5Drag = null;
+      lastDragEndAt = Date.now();
+      send("drag", source.target, {
+        drag_kind: "html5",
+        drop_target: dropEl ? extractTarget(dropEl) : {},
+        start_x: source.startX,
+        start_y: source.startY,
+        end_x: Math.round(event.clientX),
+        end_y: Math.round(event.clientY),
+        delta_x: Math.round(event.clientX - source.startX),
+        delta_y: Math.round(event.clientY - source.startY),
+        is_trusted: source.isTrusted || Boolean(event.isTrusted),
+      });
+    },
+    true
+  );
+
+  document.addEventListener(
+    "dragend",
+    () => {
+      html5Drag = null;
+    },
+    true
+  );
+
+  document.addEventListener(
+    "mousedown",
+    (event) => {
+      if (event.button !== 0) return;
+      const el = resolveElement(event, false);
+      if (!el) return;
+      const tag = el.tagName.toLowerCase();
+      const inputType = (el.getAttribute("type") || "").toLowerCase();
+      // Skip text inputs/textareas so text selection inside fields isn't misclassified as drag.
+      if (
+        (tag === "input" && inputType !== "range") ||
+        tag === "textarea" ||
+        el.isContentEditable
+      ) {
+        pointerDrag = null;
+        return;
+      }
+      pointerDrag = {
+        el,
+        target: extractTarget(el),
+        startX: event.clientX,
+        startY: event.clientY,
+        hintDraggable: isDraggableHint(el),
+        isTrusted: Boolean(event.isTrusted),
+      };
+    },
+    true
+  );
+
+  document.addEventListener(
+    "mouseup",
+    (event) => {
+      if (!pointerDrag || html5Drag) {
+        pointerDrag = null;
+        return;
+      }
+      const start = pointerDrag;
+      pointerDrag = null;
+      const dx = event.clientX - start.startX;
+      const dy = event.clientY - start.startY;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 16) return;
+
+      // Avoid treating plain text highlight drags as element drag-and-drop.
+      let selectedText = "";
+      try {
+        const sel = window.getSelection();
+        selectedText = sel ? String(sel.toString() || "").trim() : "";
+      } catch (_) {
+        selectedText = "";
+      }
+      if (selectedText && !start.hintDraggable) return;
+
+      const dropEl =
+        document.elementFromPoint(event.clientX, event.clientY) || resolveElement(event, false);
+      // Require either a draggable hint (slider/canvas/grab cursor) or dropping onto a different element.
+      if (!start.hintDraggable && (!dropEl || dropEl === start.el)) return;
+
+      flushAllPending();
+      lastDragEndAt = Date.now();
+      send("drag", start.target, {
+        drag_kind: "pointer",
+        drop_target: dropEl ? extractTarget(dropEl) : {},
+        start_x: Math.round(start.startX),
+        start_y: Math.round(start.startY),
+        end_x: Math.round(event.clientX),
+        end_y: Math.round(event.clientY),
+        delta_x: Math.round(dx),
+        delta_y: Math.round(dy),
+        is_trusted: start.isTrusted || Boolean(event.isTrusted),
+      });
+    },
+    true
+  );
+
+  // --- Click, Double-click, Middle-click, Right-click ---
   document.addEventListener(
     "click",
     (event) => {
-      flushPendingInput();
+      // Suppress synthetic click fired by browser right after a pointer drag ends.
+      if (Date.now() - lastDragEndAt < 120) return;
+      flushAllPending();
       const el = resolveElement(event, true);
       if (!el) return;
       send("click", extractTarget(el), {
         button: event.button,
+        x: Math.round(event.clientX),
+        y: Math.round(event.clientY),
+        is_trusted: Boolean(event.isTrusted),
+      });
+    },
+    true
+  );
+
+  document.addEventListener(
+    "auxclick",
+    (event) => {
+      if (event.button !== 1) return;
+      flushAllPending();
+      const el = resolveElement(event, true);
+      if (!el) return;
+      send("click", extractTarget(el), {
+        button: 1,
+        x: Math.round(event.clientX),
+        y: Math.round(event.clientY),
+        is_trusted: Boolean(event.isTrusted),
+      });
+    },
+    true
+  );
+
+  document.addEventListener(
+    "dblclick",
+    (event) => {
+      flushAllPending();
+      const el = resolveElement(event, true);
+      if (!el) return;
+      send("dblclick", extractTarget(el), {
+        button: event.button,
+        x: Math.round(event.clientX),
+        y: Math.round(event.clientY),
+        is_trusted: Boolean(event.isTrusted),
+      });
+    },
+    true
+  );
+
+  document.addEventListener(
+    "contextmenu",
+    (event) => {
+      flushAllPending();
+      const el = resolveElement(event, true);
+      if (!el) return;
+      send("right_click", extractTarget(el), {
+        button: 2,
         x: Math.round(event.clientX),
         y: Math.round(event.clientY),
         is_trusted: Boolean(event.isTrusted),
@@ -296,7 +729,7 @@
   document.addEventListener(
     "submit",
     (event) => {
-      flushPendingInput();
+      flushAllPending();
       const el = resolveElement(event, false);
       if (!el) return;
       send("submit", extractTarget(el), {
@@ -332,20 +765,26 @@
     true
   );
 
-  // --- Meaningful hover transitions (dwell >= 250ms on interactive elements) ---
+  // --- Meaningful hover transitions (dwell >= 250ms on interactive/hoverable elements) ---
   let hoverTimer = null;
+  let pendingHoverEl = null;
   let lastHovered = null;
 
   document.addEventListener(
     "mouseover",
     (event) => {
-      const el = resolveElement(event, true);
-      if (!el || el === lastHovered) return;
-      if (!el.matches || !el.matches(INTERACTIVE_SELECTOR)) return;
+      const el = resolveHoverElement(event);
+      if (!el || el === lastHovered || el === pendingHoverEl) return;
       if (hoverTimer !== null) clearTimeout(hoverTimer);
+      pendingHoverEl = el;
+      const x = Math.round(event.clientX);
+      const y = Math.round(event.clientY);
+      const isTrusted = Boolean(event.isTrusted);
       hoverTimer = setTimeout(() => {
+        hoverTimer = null;
+        pendingHoverEl = null;
         lastHovered = el;
-        send("hover", extractTarget(el), { is_trusted: Boolean(event.isTrusted) });
+        send("hover", extractTarget(el), { x, y, is_trusted: isTrusted });
       }, 250);
     },
     true
@@ -354,38 +793,23 @@
   document.addEventListener(
     "mouseout",
     (event) => {
-      if (lastHovered && event.relatedTarget && lastHovered.contains(event.relatedTarget)) {
+      const related = event.relatedTarget;
+      if (pendingHoverEl && related && pendingHoverEl.contains(related)) {
+        return;
+      }
+      if (lastHovered && related && lastHovered.contains(related)) {
         return;
       }
       if (hoverTimer !== null) {
         clearTimeout(hoverTimer);
         hoverTimer = null;
+        pendingHoverEl = null;
       }
-      if (lastHovered && (!event.relatedTarget || !lastHovered.contains(event.relatedTarget))) {
+      if (lastHovered && (!related || !lastHovered.contains(related))) {
         lastHovered = null;
       }
     },
     true
-  );
-
-  // --- Debounced scroll ---
-  let scrollTimer = null;
-  window.addEventListener(
-    "scroll",
-    () => {
-      if (scrollTimer !== null) clearTimeout(scrollTimer);
-      scrollTimer = setTimeout(() => {
-        send(
-          "scroll",
-          { tag: "window" },
-          {
-            scroll_x: Math.round(window.scrollX || 0),
-            scroll_y: Math.round(window.scrollY || 0),
-          }
-        );
-      }, 300);
-    },
-    { passive: true, capture: true }
   );
 
   // --- SPA back/forward, hash navigation & tab focus ---
@@ -395,6 +819,7 @@
     const url = window.location ? window.location.href : "";
     if (!url || url === lastSpaUrl) return;
     lastSpaUrl = url;
+    flushAllPending();
     send("navigation", { tag: "window" }, {
       url,
       title: document.title || "",
@@ -414,6 +839,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       wasHidden = true;
+      flushAllPending();
     } else if (wasHidden) {
       wasHidden = false;
       send("navigation", { tag: "window" }, {
@@ -602,7 +1028,7 @@
   }
 
   window.addEventListener("pagehide", () => {
-    flushPendingInput();
+    flushAllPending();
     flushMutations();
   });
 

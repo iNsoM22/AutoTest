@@ -23,6 +23,9 @@ class EventType(StrEnum):
 
     # Page-level interaction & DOM observations
     CLICK = "click"
+    DBLCLICK = "dblclick"
+    RIGHT_CLICK = "right_click"
+    DRAG = "drag"
     INPUT = "input"
     CHANGE = "change"
     SUBMIT = "submit"
