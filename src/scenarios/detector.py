@@ -12,12 +12,16 @@ from src.utils import dedupe_preserve, target_label
 _USER_ACTION_TYPES = frozenset(
     {
         ProcessedActionType.CLICK,
+        ProcessedActionType.DBLCLICK,
+        ProcessedActionType.RIGHT_CLICK,
+        ProcessedActionType.DRAG,
         ProcessedActionType.FILL,
         ProcessedActionType.SELECT,
         ProcessedActionType.CHECK,
         ProcessedActionType.SUBMIT,
         ProcessedActionType.PRESS_KEY,
         ProcessedActionType.HOVER,
+        ProcessedActionType.SCROLL,
     }
 )
 
@@ -189,7 +193,12 @@ class ScenarioDetector:
     def _closes_boundary(event: ProcessedEvent, current_path: str) -> bool:
         if event.action_type == ProcessedActionType.SUBMIT:
             return True
-        if event.action_type in (ProcessedActionType.CLICK, ProcessedActionType.PRESS_KEY):
+        if event.action_type in (
+            ProcessedActionType.CLICK,
+            ProcessedActionType.DBLCLICK,
+            ProcessedActionType.RIGHT_CLICK,
+            ProcessedActionType.PRESS_KEY,
+        ):
             outcome_path = _nav_outcome_path(event)
             if outcome_path and outcome_path != current_path:
                 return True

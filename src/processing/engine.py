@@ -22,21 +22,42 @@ _STATIC_RESOURCE_TYPES = frozenset({"image", "font", "stylesheet", "media", "man
 _INTERACTION_TYPES = frozenset(
     {
         EventType.CLICK,
+        EventType.DBLCLICK,
+        EventType.RIGHT_CLICK,
+        EventType.DRAG,
         EventType.INPUT,
         EventType.CHANGE,
         EventType.SUBMIT,
         EventType.KEYDOWN,
         EventType.HOVER,
+        EventType.SCROLL,
     }
 )
 _NAV_TRIGGER_ACTIONS = frozenset(
     {
         ProcessedActionType.CLICK,
+        ProcessedActionType.DBLCLICK,
+        ProcessedActionType.RIGHT_CLICK,
+        ProcessedActionType.DRAG,
         ProcessedActionType.SUBMIT,
         ProcessedActionType.PRESS_KEY,
     }
 )
-_KEEP_KEYS = frozenset({"Enter", "Escape"})
+_CLICK_FOLLOW_TYPES = frozenset({EventType.CLICK, EventType.DBLCLICK, EventType.RIGHT_CLICK})
+_KEEP_KEYS = frozenset(
+    {
+        "Enter",
+        "Escape",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "PageUp",
+        "PageDown",
+        "Home",
+        "End",
+    }
+)
 _MODIFIER_ONLY_KEYS = frozenset({"Control", "Shift", "Alt", "Meta"})
 
 
@@ -85,7 +106,22 @@ def _summarize_action(
     if action_type == ProcessedActionType.CLOSE_TAB:
         return f"Close tab ({payload.get('url', '')})"
     if action_type == ProcessedActionType.CLICK:
+        if payload.get("button") == 1:
+            return f"Middle-click '{label}'"
         return f"Click '{label}'"
+    if action_type == ProcessedActionType.DBLCLICK:
+        return f"Double-click '{label}'"
+    if action_type == ProcessedActionType.RIGHT_CLICK:
+        return f"Right-click '{label}'"
+    if action_type == ProcessedActionType.DRAG:
+        drop_target = payload.get("drop_target")
+        if isinstance(drop_target, dict) and drop_target:
+            drop_label = _target_label(drop_target)
+            if drop_label and drop_label != label:
+                return f"Drag '{label}' to '{drop_label}'"
+        dx = payload.get("delta_x", 0)
+        dy = payload.get("delta_y", 0)
+        return f"Drag '{label}' by ({dx}, {dy})"
     if action_type == ProcessedActionType.FILL:
         val = payload.get("value", "")
         return f"Fill '{label}' with '{val}'"
@@ -108,7 +144,19 @@ def _summarize_action(
     if action_type == ProcessedActionType.HOVER:
         return f"Hover over '{label}'"
     if action_type == ProcessedActionType.SCROLL:
-        return f"Scroll to ({payload.get('scroll_x', 0)}, {payload.get('scroll_y', 0)})"
+        scroll_kind = str(payload.get("scroll_kind", "scroll") or "scroll")
+        tag = str(target.get("tag", "window") or "window").lower()
+        is_window = tag == "window" or payload.get("target_kind") == "window"
+        if scroll_kind == "wheel":
+            dx = payload.get("delta_x", 0)
+            dy = payload.get("delta_y", 0)
+            where = "page" if is_window else f"'{label}'"
+            return f"Wheel scroll ({dx}, {dy}) on {where}"
+        sx = payload.get("scroll_x", 0)
+        sy = payload.get("scroll_y", 0)
+        if is_window:
+            return f"Scroll page to ({sx}, {sy})"
+        return f"Scroll '{label}' to ({sx}, {sy})"
     return f"{action_type.value} '{label}'"
 
 
@@ -131,11 +179,12 @@ class ProcessingEngine:
 
         ordered = sorted(raw_events, key=lambda e: (e.sequence_no, e.timestamp))
         notable_mutations_by_page = self._index_notable_mutations(ordered)
+        clicks_by_page = self._index_clicks(ordered)
 
         kept_events: list[RawEvent] = []
         dropped_count = 0
         for event in ordered:
-            if self._should_drop(event, notable_mutations_by_page):
+            if self._should_drop(event, notable_mutations_by_page, clicks_by_page):
                 dropped_count += 1
             else:
                 kept_events.append(event)
@@ -165,10 +214,34 @@ class ProcessingEngine:
                 index.setdefault(event.page_id, []).append(event.timestamp)
         return index
 
+    def _index_clicks(
+        self, events: Sequence[RawEvent]
+    ) -> dict[str | None, list[tuple[datetime, tuple[str, str, str, str, str]]]]:
+        index: dict[str | None, list[tuple[datetime, tuple[str, str, str, str, str]]]] = {}
+        for event in events:
+            if event.event_type in _CLICK_FOLLOW_TYPES:
+                index.setdefault(event.page_id, []).append(
+                    (event.timestamp, _target_key(event.target))
+                )
+        return index
+
+    def _has_notable_mutation_after(
+        self,
+        event: RawEvent,
+        notable_mutations_by_page: dict[str | None, list[datetime]],
+        window_ms: int,
+    ) -> bool:
+        for ts in notable_mutations_by_page.get(event.page_id, []):
+            delta = _ms_between(event.timestamp, ts)
+            if 0.0 <= delta <= window_ms:
+                return True
+        return False
+
     def _should_drop(
         self,
         event: RawEvent,
         notable_mutations_by_page: dict[str | None, list[datetime]],
+        clicks_by_page: dict[str | None, list[tuple[datetime, tuple[str, str, str, str, str]]]],
     ) -> bool:
         etype = event.event_type
         payload = event.payload
@@ -181,16 +254,32 @@ class ProcessingEngine:
             return True
 
         if etype == EventType.SCROLL:
-            return not self._config.keep_scrolls
+            if not self._config.keep_scrolls:
+                return True
+            # Drop tiny accidental jitter scrolls.
+            if "delta_x" in payload or "delta_y" in payload:
+                dx = abs(int(payload.get("delta_x", 0) or 0))
+                dy = abs(int(payload.get("delta_y", 0) or 0))
+                magnitude = max(dx, dy)
+            else:
+                sx = abs(int(payload.get("scroll_x", 0) or 0))
+                sy = abs(int(payload.get("scroll_y", 0) or 0))
+                magnitude = max(sx, sy)
+            return magnitude < self._config.min_scroll_delta_px
 
         if etype == EventType.HOVER:
             if self._config.keep_hovers:
                 return False
-            # Keep hover only if followed closely by a notable DOM mutation on the same page
-            timestamps = notable_mutations_by_page.get(event.page_id, [])
-            for ts in timestamps:
-                delta = _ms_between(event.timestamp, ts)
-                if 0.0 <= delta <= self._config.hover_mutation_window_ms:
+            # Keep hover if followed closely by a notable DOM mutation on the same page
+            if self._has_notable_mutation_after(
+                event, notable_mutations_by_page, self._config.hover_mutation_window_ms
+            ):
+                return False
+            # Also keep hover if followed by a click on a DIFFERENT element (CSS :hover menu)
+            hover_key = _target_key(event.target)
+            for click_ts, click_key in clicks_by_page.get(event.page_id, []):
+                delta = _ms_between(event.timestamp, click_ts)
+                if 0.0 <= delta <= self._config.hover_click_window_ms and click_key != hover_key:
                     return False
             return True
 
@@ -584,7 +673,48 @@ class ProcessingEngine:
             return
 
         if etype == EventType.CLICK:
+            # Suppress stray synthetic click immediately following a drag on the same page
+            if (
+                last is not None
+                and last.page_id == event.page_id
+                and last.action_type == ProcessedActionType.DRAG
+                and _ms_between(last.ended_at, event.timestamp) <= 150.0
+            ):
+                last.raw_event_ids = _merge_ids(last.raw_event_ids, [event.id])
+                last.ended_at = max(last.ended_at, event.timestamp)
+                return
             actions.append(self._make_action(event, ProcessedActionType.CLICK))
+            return
+
+        if etype == EventType.DBLCLICK:
+            # Collapse up to two preceding single clicks on the same target into one DBLCLICK
+            collapsed_ids: list[str] = []
+            started_at = event.timestamp
+            for _ in range(2):
+                if (
+                    actions
+                    and actions[-1].page_id == event.page_id
+                    and actions[-1].action_type == ProcessedActionType.CLICK
+                    and _target_key(actions[-1].target) == _target_key(event.target)
+                    and _ms_between(actions[-1].ended_at, event.timestamp) <= 650.0
+                ):
+                    prev_click = actions.pop()
+                    collapsed_ids = [*prev_click.raw_event_ids, *collapsed_ids]
+                    started_at = min(started_at, prev_click.started_at)
+                else:
+                    break
+            action = self._make_action(event, ProcessedActionType.DBLCLICK)
+            action.started_at = started_at
+            action.raw_event_ids = _merge_ids(collapsed_ids, action.raw_event_ids)
+            actions.append(action)
+            return
+
+        if etype == EventType.RIGHT_CLICK:
+            actions.append(self._make_action(event, ProcessedActionType.RIGHT_CLICK))
+            return
+
+        if etype == EventType.DRAG:
+            actions.append(self._make_action(event, ProcessedActionType.DRAG))
             return
 
         if etype == EventType.KEYDOWN:
@@ -592,10 +722,43 @@ class ProcessingEngine:
             return
 
         if etype == EventType.HOVER:
+            # Deduplicate consecutive identical hovers on the same target
+            if (
+                last is not None
+                and last.page_id == event.page_id
+                and last.action_type == ProcessedActionType.HOVER
+                and _target_key(last.target) == _target_key(event.target)
+            ):
+                last.raw_event_ids = _merge_ids(last.raw_event_ids, [event.id])
+                last.ended_at = max(last.ended_at, event.timestamp)
+                return
             actions.append(self._make_action(event, ProcessedActionType.HOVER))
             return
 
         if etype == EventType.SCROLL:
+            # Coalesce consecutive scrolls on the same target & kind within merge window
+            scroll_kind = str(event.payload.get("scroll_kind", "scroll") or "scroll")
+            if (
+                last is not None
+                and last.page_id == event.page_id
+                and last.action_type == ProcessedActionType.SCROLL
+                and _target_key(last.target) == _target_key(event.target)
+                and str(last.payload.get("scroll_kind", "scroll") or "scroll") == scroll_kind
+                and _ms_between(last.ended_at, event.timestamp)
+                <= self._config.scroll_merge_window_ms
+            ):
+                prev_dx = int(last.payload.get("delta_x", 0) or 0)
+                prev_dy = int(last.payload.get("delta_y", 0) or 0)
+                cur_dx = int(event.payload.get("delta_x", 0) or 0)
+                cur_dy = int(event.payload.get("delta_y", 0) or 0)
+                last.payload.update(event.payload)
+                if "delta_x" in event.payload or prev_dx:
+                    last.payload["delta_x"] = prev_dx + cur_dx
+                if "delta_y" in event.payload or prev_dy:
+                    last.payload["delta_y"] = prev_dy + cur_dy
+                last.ended_at = max(last.ended_at, event.timestamp)
+                last.raw_event_ids = _merge_ids(last.raw_event_ids, [event.id])
+                return
             actions.append(self._make_action(event, ProcessedActionType.SCROLL))
 
     @staticmethod

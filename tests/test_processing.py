@@ -85,12 +85,12 @@ def test_processing_filters_noise_and_keeps_meaningful_hover() -> None:
             source=EventSource.PLAYWRIGHT,
             payload={"level": "log", "text": "debug info"},
         ),
-        # Scroll -> dropped by default
+        # Tiny micro-scroll jitter -> dropped by default
         _make_event(
             5,
             EventType.SCROLL,
             offset_ms=150,
-            payload={"scroll_x": 0, "scroll_y": 240},
+            payload={"scroll_x": 0, "scroll_y": 5, "delta_x": 0, "delta_y": 5},
         ),
         # Untrusted synthetic click -> dropped
         _make_event(

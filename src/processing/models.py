@@ -15,6 +15,9 @@ class ProcessedActionType(StrEnum):
 
     NAVIGATE = "navigate"
     CLICK = "click"
+    DBLCLICK = "dblclick"
+    RIGHT_CLICK = "right_click"
+    DRAG = "drag"
     FILL = "fill"
     SELECT = "select"
     CHECK = "check"
@@ -70,8 +73,11 @@ class ProcessingConfig(BaseModel):
     correlation_window_ms: int = Field(default=2500, ge=100, le=30000)
     input_merge_window_ms: int = Field(default=3000, ge=100, le=30000)
     hover_mutation_window_ms: int = Field(default=600, ge=100, le=5000)
+    hover_click_window_ms: int = Field(default=1500, ge=100, le=5000)
+    scroll_merge_window_ms: int = Field(default=1200, ge=100, le=10000)
+    min_scroll_delta_px: int = Field(default=20, ge=0, le=2000)
     drop_untrusted: bool = True
-    keep_scrolls: bool = False
+    keep_scrolls: bool = True
     keep_hovers: bool = False
 
 
