@@ -649,6 +649,7 @@ class PytestPlaywrightGenerator:
             return lines
 
         if atype == ProcessedActionType.SCROLL:
+            scroll_kind = str(action.metadata.get("scroll_kind", "scroll") or "scroll")
             coords = action.value.split(",", 1) if "," in action.value else []
             if len(coords) == 2:
                 try:
@@ -656,7 +657,23 @@ class PytestPlaywrightGenerator:
                 except ValueError:
                     lines.append(f"    # {_safe_comment_text(action.summary)}")
                 else:
-                    lines.append(f"    {page_var}.evaluate('window.scrollTo({sx}, {sy})')")
+                    if scroll_kind == "wheel":
+                        if "x" in action.metadata and "y" in action.metadata:
+                            try:
+                                mx = int(action.metadata["x"])
+                                my = int(action.metadata["y"])
+                            except (ValueError, TypeError):
+                                pass
+                            else:
+                                lines.append(f"    {page_var}.mouse.move({mx}, {my})")
+                        lines.append(f"    {page_var}.mouse.wheel({sx}, {sy})")
+                    elif action.selector is not None:
+                        loc = _locator_expr(page_var, action.selector)
+                        lines.append(
+                            f"    {loc}.evaluate('(el, [x, y]) => el.scrollTo(x, y)', [{sx}, {sy}])"
+                        )
+                    else:
+                        lines.append(f"    {page_var}.evaluate('window.scrollTo({sx}, {sy})')")
             else:
                 lines.append(f"    # {_safe_comment_text(action.summary)}")
             return lines
@@ -666,9 +683,53 @@ class PytestPlaywrightGenerator:
 
         if atype == ProcessedActionType.CLICK:
             if locator is not None:
-                lines.append(f"    {locator}.click()")
+                button = action.metadata.get("button")
+                if button == 1:
+                    lines.append(f"    {locator}.click(button='middle')")
+                elif button == 2:
+                    lines.append(f"    {locator}.click(button='right')")
+                else:
+                    lines.append(f"    {locator}.click()")
             else:
                 lines.append(f"    # TODO: add selector for click step ({safe_summary})")
+            return lines
+
+        if atype == ProcessedActionType.DBLCLICK:
+            if locator is not None:
+                lines.append(f"    {locator}.dblclick()")
+            else:
+                lines.append(f"    # TODO: add selector for double-click step ({safe_summary})")
+            return lines
+
+        if atype == ProcessedActionType.RIGHT_CLICK:
+            if locator is not None:
+                lines.append(f"    {locator}.click(button='right')")
+            else:
+                lines.append(f"    # TODO: add selector for right-click step ({safe_summary})")
+            return lines
+
+        if atype == ProcessedActionType.DRAG:
+            drag_kind = str(action.metadata.get("drag_kind", "html5") or "html5")
+            drop_loc = (
+                _locator_expr(page_var, action.drop_selector)
+                if action.drop_selector is not None
+                else None
+            )
+            if locator is not None and drop_loc is not None and drag_kind == "html5":
+                lines.append(f"    {locator}.drag_to({drop_loc})")
+            elif all(k in action.metadata for k in ("start_x", "start_y", "end_x", "end_y")):
+                sx = int(action.metadata["start_x"])
+                sy = int(action.metadata["start_y"])
+                ex = int(action.metadata["end_x"])
+                ey = int(action.metadata["end_y"])
+                lines.append(f"    {page_var}.mouse.move({sx}, {sy})")
+                lines.append(f"    {page_var}.mouse.down()")
+                lines.append(f"    {page_var}.mouse.move({ex}, {ey}, steps=10)")
+                lines.append(f"    {page_var}.mouse.up()")
+            elif locator is not None and drop_loc is not None:
+                lines.append(f"    {locator}.drag_to({drop_loc})")
+            else:
+                lines.append(f"    # TODO: add selectors for drag step ({safe_summary})")
             return lines
 
         if atype == ProcessedActionType.FILL:

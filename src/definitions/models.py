@@ -6,7 +6,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -100,12 +100,14 @@ class TestAction(BaseModel):
     summary: str
     selector: SelectorCandidate | None = None
     fallback_selectors: list[SelectorCandidate] = Field(default_factory=list)
+    drop_selector: SelectorCandidate | None = None
     value: str = ""
     url: str = ""
     key: str = ""
     checked: bool | None = None
     is_redacted: bool = False
     via_form_submit: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
     source_processed_event_id: str | None = None
     raw_event_ids: list[str] = Field(default_factory=list)
 

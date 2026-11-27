@@ -262,6 +262,8 @@ class TestDefinitionBuilder:
             effective_target = event.payload["trigger_target"]
 
         primary, fallbacks = build_selector_candidates(effective_target)
+        drop_selector: SelectorCandidate | None = None
+        metadata: dict[str, Any] = {}
 
         value = ""
         url = ""
@@ -272,6 +274,25 @@ class TestDefinitionBuilder:
 
         if event.action_type in (ProcessedActionType.NAVIGATE, ProcessedActionType.OPEN_TAB):
             url = str(event.payload.get("url", ""))
+        elif event.action_type == ProcessedActionType.CLICK:
+            button = event.payload.get("button")
+            if button in (1, 2):
+                metadata["button"] = int(button)
+        elif event.action_type == ProcessedActionType.DRAG:
+            drop_target = event.payload.get("drop_target")
+            if isinstance(drop_target, dict) and drop_target:
+                drop_selector, _ = build_selector_candidates(drop_target)
+            for meta_key in (
+                "drag_kind",
+                "start_x",
+                "start_y",
+                "end_x",
+                "end_y",
+                "delta_x",
+                "delta_y",
+            ):
+                if meta_key in event.payload:
+                    metadata[meta_key] = event.payload[meta_key]
         elif event.action_type == ProcessedActionType.FILL:
             raw_val = str(event.payload.get("value", ""))
             is_redacted = bool(event.payload.get("redacted")) or raw_val == _REDACTED_MARKER
@@ -289,9 +310,27 @@ class TestDefinitionBuilder:
             ]
             key = "+".join([*mods, raw_key]) if mods and raw_key else raw_key
         elif event.action_type == ProcessedActionType.SCROLL:
-            sx = int(event.payload.get("scroll_x", 0) or 0)
-            sy = int(event.payload.get("scroll_y", 0) or 0)
-            value = f"{sx},{sy}"
+            scroll_kind = str(event.payload.get("scroll_kind", "scroll") or "scroll")
+            target_kind = str(event.payload.get("target_kind", "") or "")
+            tag = str(effective_target.get("tag", "window") or "window").lower()
+            if tag == "window" or target_kind == "window":
+                primary = None
+                fallbacks = []
+            if scroll_kind == "wheel":
+                dx = int(event.payload.get("delta_x", 0) or 0)
+                dy = int(event.payload.get("delta_y", 0) or 0)
+                value = f"{dx},{dy}"
+                metadata["scroll_kind"] = "wheel"
+                metadata["delta_x"] = dx
+                metadata["delta_y"] = dy
+                if "x" in event.payload and "y" in event.payload:
+                    metadata["x"] = int(event.payload["x"])
+                    metadata["y"] = int(event.payload["y"])
+            else:
+                sx = int(event.payload.get("scroll_x", 0) or 0)
+                sy = int(event.payload.get("scroll_y", 0) or 0)
+                value = f"{sx},{sy}"
+                metadata["scroll_kind"] = "scroll"
         elif event.action_type == ProcessedActionType.SUBMIT:
             key = str(event.payload.get("trigger_key", ""))
             has_trigger_target = isinstance(event.payload.get("trigger_target"), dict)
@@ -308,12 +347,14 @@ class TestDefinitionBuilder:
             summary=event.summary,
             selector=primary,
             fallback_selectors=fallbacks,
+            drop_selector=drop_selector,
             value=value,
             url=url,
             key=key,
             checked=checked,
             is_redacted=is_redacted,
             via_form_submit=via_form_submit,
+            metadata=metadata,
             source_processed_event_id=event.id,
             raw_event_ids=list(event.raw_event_ids),
         )
