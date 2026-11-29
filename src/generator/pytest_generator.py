@@ -115,7 +115,9 @@ def _has_executable_statement(lines: Sequence[str]) -> bool:
 
 def _needs_os_import(definitions: Sequence[TestDefinition]) -> bool:
     return any(
-        a.action_type == ProcessedActionType.FILL and a.is_redacted and a.selector is not None
+        a.action_type in (ProcessedActionType.FILL, ProcessedActionType.SELECT)
+        and a.is_redacted
+        and a.selector is not None
         for d in definitions
         for a in d.actions
     )
@@ -748,7 +750,14 @@ class PytestPlaywrightGenerator:
 
         if atype == ProcessedActionType.SELECT:
             if locator is not None:
-                lines.append(f"    {locator}.select_option({action.value!r})")
+                if action.is_redacted:
+                    env_key = f"TEST_SECRET_STEP_{action.order_index}"
+                    lines.append(
+                        f"    # Redacted sensitive selection; supply {env_key} in environment."
+                    )
+                    lines.append(f"    {locator}.select_option(os.environ.get({env_key!r}, ''))")
+                else:
+                    lines.append(f"    {locator}.select_option({action.value!r})")
             else:
                 lines.append(f"    # TODO: add selector for select step ({safe_summary})")
             return lines

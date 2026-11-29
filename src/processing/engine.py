@@ -16,6 +16,7 @@ from src.processing.models import (
     ProcessingResult,
 )
 from src.recording.models import EventType, RawEvent
+from src.recording.redaction import REDACTED_VALUE
 from src.utils import dedupe_preserve, target_label
 
 _STATIC_RESOURCE_TYPES = frozenset({"image", "font", "stylesheet", "media", "manifest", "other"})
@@ -285,7 +286,7 @@ class ProcessingEngine:
 
         if etype == EventType.KEYDOWN:
             key = str(payload.get("key", ""))
-            if not key or key in _MODIFIER_ONLY_KEYS:
+            if not key or key in _MODIFIER_ONLY_KEYS or key == REDACTED_VALUE:
                 return True
             has_modifier = bool(payload.get("ctrl") or payload.get("alt") or payload.get("meta"))
             return key not in _KEEP_KEYS and not has_modifier
@@ -557,11 +558,15 @@ class ProcessingEngine:
                 and _ms_between(last.ended_at, event.timestamp)
                 <= self._config.input_merge_window_ms
             ):
-                was_redacted = bool(last.payload.get("redacted"))
+                was_redacted = (
+                    bool(last.payload.get("redacted"))
+                    or last.payload.get("value") == REDACTED_VALUE
+                )
                 last.payload.update(event.payload)
-                if was_redacted:
+                if was_redacted or bool(event.payload.get("redacted")):
                     last.payload["redacted"] = True
-                    last.payload["value"] = "[REDACTED]"
+                    if was_redacted or event.payload.get("value") == REDACTED_VALUE:
+                        last.payload["value"] = REDACTED_VALUE
                 last.ended_at = max(last.ended_at, event.timestamp)
                 last.raw_event_ids = _merge_ids(last.raw_event_ids, [event.id])
                 return
@@ -637,9 +642,13 @@ class ProcessingEngine:
                 and last.action_type == ProcessedActionType.FILL
                 and _target_key(last.target) == _target_key(event.target)
             ):
-                if event.payload.get("redacted"):
+                if (
+                    event.payload.get("redacted")
+                    or event.payload.get("value") == REDACTED_VALUE
+                    or last.payload.get("value") == REDACTED_VALUE
+                ):
                     last.payload["redacted"] = True
-                    last.payload["value"] = "[REDACTED]"
+                    last.payload["value"] = REDACTED_VALUE
                 elif not last.payload.get("redacted") and "value" in event.payload:
                     last.payload["value"] = event.payload["value"]
                 last.ended_at = max(last.ended_at, event.timestamp)

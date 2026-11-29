@@ -282,6 +282,9 @@ class ProcessedRecordingReproducer:
             return self._replay_scroll(page, scope, event, timeout_ms)
 
         if action == ProcessedActionType.PRESS_KEY:
+            raw_key = str(payload.get("key", "") or "")
+            if raw_key in _REDACTED_MARKERS or REDACTED_VALUE in raw_key:
+                return "skipped", "Skipped redacted keystroke.", page
             key = self._build_key_combo(payload)
             if not key:
                 return "skipped", "No key recorded.", page
@@ -345,7 +348,11 @@ class ProcessedRecordingReproducer:
 
         if action == ProcessedActionType.FILL:
             value = str(payload.get("value", "") or "")
-            if value in _REDACTED_MARKERS or bool(payload.get("redacted")):
+            if (
+                value in _REDACTED_MARKERS
+                or REDACTED_VALUE in value
+                or bool(payload.get("redacted"))
+            ):
                 return "skipped", "Skipped redacted sensitive value.", page
             with suppress(PlaywrightError):
                 locator.scroll_into_view_if_needed()
@@ -354,9 +361,15 @@ class ProcessedRecordingReproducer:
 
         if action == ProcessedActionType.SELECT:
             value = str(payload.get("value", "") or "")
-            if value in _REDACTED_MARKERS or bool(payload.get("redacted")):
-                return "skipped", "Skipped redacted select value.", page
             selected_text = str(payload.get("selected_text", "") or "").strip()
+            if (
+                value in _REDACTED_MARKERS
+                or REDACTED_VALUE in value
+                or selected_text in _REDACTED_MARKERS
+                or REDACTED_VALUE in selected_text
+                or bool(payload.get("redacted"))
+            ):
+                return "skipped", "Skipped redacted select value.", page
             with suppress(PlaywrightError):
                 locator.scroll_into_view_if_needed()
             if value:

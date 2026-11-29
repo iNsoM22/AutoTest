@@ -28,12 +28,22 @@ from src.processing.models import (
     ProcessedActionType,
     ProcessedEvent,
 )
+from src.recording.redaction import REDACTED_VALUE
 from src.scenarios.models import Scenario
 from src.utils import dedupe_preserve
 
 _AUTH_KEYWORDS = ("login", "log in", "sign in", "signin", "authenticate", "auth")
-_AUTH_FIELD_KEYWORDS = ("password", "passwd", "pwd", "passcode", "login", "signin", "auth")
-_REDACTED_MARKER = "[REDACTED]"
+_AUTH_FIELD_KEYWORDS = (
+    "password",
+    "passwd",
+    "pwd",
+    "passcode",
+    "passphrase",
+    "login",
+    "signin",
+    "auth",
+)
+_REDACTED_MARKER = REDACTED_VALUE
 _MODIFIER_KEY_MAP = {
     "ctrl": "Control",
     "alt": "Alt",
@@ -47,6 +57,8 @@ def _url_path_fragment(url: str) -> str:
         return ""
     parsed = urlsplit(url)
     path = parsed.path or "/"
+    if _REDACTED_MARKER in path or "%5BREDACTED%5D" in path.upper():
+        return ""
     if parsed.query:
         query_upper = parsed.query.upper()
         if _REDACTED_MARKER in parsed.query or "%5BREDACTED%5D" in query_upper:
@@ -295,10 +307,12 @@ class TestDefinitionBuilder:
                     metadata[meta_key] = event.payload[meta_key]
         elif event.action_type == ProcessedActionType.FILL:
             raw_val = str(event.payload.get("value", ""))
-            is_redacted = bool(event.payload.get("redacted")) or raw_val == _REDACTED_MARKER
+            is_redacted = bool(event.payload.get("redacted")) or _REDACTED_MARKER in raw_val
             value = "" if is_redacted else raw_val
         elif event.action_type == ProcessedActionType.SELECT:
-            value = str(event.payload.get("value") or event.payload.get("selected_text") or "")
+            raw_val = str(event.payload.get("value") or event.payload.get("selected_text") or "")
+            is_redacted = bool(event.payload.get("redacted")) or _REDACTED_MARKER in raw_val
+            value = "" if is_redacted else raw_val
         elif event.action_type == ProcessedActionType.CHECK:
             checked = bool(event.payload.get("checked", True))
         elif event.action_type == ProcessedActionType.PRESS_KEY:
@@ -495,7 +509,7 @@ class TestDefinitionBuilder:
                 if entry.get("visible") is False:
                     continue
                 text = " ".join(str(entry.get("text", "")).split())
-                if text and len(text) <= 120:
+                if text and len(text) <= 120 and _REDACTED_MARKER not in text:
                     return TestAssertion(
                         order_index=order_index,
                         assertion_type=AssertionType.TEXT_VISIBLE,
