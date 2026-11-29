@@ -17,6 +17,7 @@ from playwright.sync_api import (
 from playwright.sync_api import Error as PlaywrightError
 
 from src.browser.models import BrowserCallbacks, BrowserLaunchConfig, BrowserState, PageInfo
+from src.recording.redaction import redact_url
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class BrowserManager:
             logger.info(
                 "Launched dedicated Chromium (headless=%s, start_url=%s)",
                 config.headless,
-                info.url or target_url,
+                redact_url(info.url or target_url),
             )
             return info
         except Exception as exc:

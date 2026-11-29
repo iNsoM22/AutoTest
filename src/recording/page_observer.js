@@ -3,7 +3,8 @@
   window.__autotestObserverInstalled = true;
 
   const SENSITIVE_RE =
-    /(password|passwd|secret|token|api[_-]?key|authorization|cookie|session[_-]?id|credit[_-]?card|card[_-]?number|private[_-]?key|(?:^|[^a-z0-9])(?:pwd|auth|cvv|cvc|ssn|pin|otp)(?:$|[^a-z0-9]))/i;
+    /(password|passwd|passcode|passphrase|secret|token|api[_-]?key|access[_-]?key|authorization|cookie|session[_-]?id|credit[_-]?card|card[_-]?number|security[_-]?code|private[_-]?key|routing[_-]?number|account[_-]?number|bank[_-]?account|mfa[_-]?code|totp|(?:^|[^a-z0-9])(?:pwd|auth|cvv|cvc|ssn|pin|otp|iban)(?:$|[^a-z0-9]))/i;
+  const everSensitiveElements = new WeakSet();
   const DYNAMIC_ID_RE =
     /(?:^[0-9a-f]{8,}$|^[0-9]+$|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|^ember\d+$|^react-[a-z0-9-]+$|^:r[0-9a-z]+:$|^mui-\d+$|^radix-[a-z0-9:-]+$|^headlessui-[a-z0-9:-]+$|^mat-(?:input|select|option|tab|mdc)-\d+$|^cdk-[a-z0-9-]+-\d+$|[_-][0-9a-f]{8,}$|[_-]\d{6,}$|[:]\w+[:])/i;
   const TEST_ID_ATTRS = ["data-testid", "data-test-id", "data-cy", "data-test", "data-qa"];
@@ -89,24 +90,62 @@
     return "";
   }
 
+  function isSensitiveName(raw) {
+    if (!raw) return false;
+    const normalized = String(raw)
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+    return SENSITIVE_RE.test(normalized);
+  }
+
   function isSensitiveElement(el) {
     if (!el || el.nodeType !== 1) return false;
+    if (everSensitiveElements.has(el)) return true;
     const type = (el.getAttribute("type") || "").toLowerCase();
-    if (type === "password") return true;
+    if (type === "password") {
+      everSensitiveElements.add(el);
+      return true;
+    }
     const autocomplete = (el.getAttribute("autocomplete") || "").toLowerCase();
-    if (autocomplete.includes("password") || autocomplete.includes("cc-")) return true;
+    if (
+      autocomplete.includes("password") ||
+      autocomplete.includes("cc-") ||
+      autocomplete.includes("one-time-code")
+    ) {
+      return true;
+    }
     const name = el.getAttribute("name") || "";
     const id = el.getAttribute("id") || "";
     const ariaLabel = el.getAttribute("aria-label") || "";
     const label = getAssociatedLabel(el);
     const placeholder = el.getAttribute("placeholder") || "";
-    return (
-      SENSITIVE_RE.test(name) ||
-      SENSITIVE_RE.test(id) ||
-      SENSITIVE_RE.test(ariaLabel) ||
-      SENSITIVE_RE.test(label) ||
-      SENSITIVE_RE.test(placeholder)
-    );
+    const title = el.getAttribute("title") || "";
+    if (
+      isSensitiveName(name) ||
+      isSensitiveName(id) ||
+      isSensitiveName(ariaLabel) ||
+      isSensitiveName(label) ||
+      isSensitiveName(placeholder) ||
+      isSensitiveName(title)
+    ) {
+      return true;
+    }
+    for (const attr of TEST_ID_ATTRS) {
+      const val = el.getAttribute(attr);
+      if (val && isSensitiveName(val)) return true;
+    }
+    return false;
+  }
+
+  function isSensitiveMutationTarget(el) {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 3) {
+      if (isSensitiveElement(cur)) return true;
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
   }
 
   function cleanText(raw, maxLen = 120) {
@@ -871,7 +910,9 @@
         : isNotable
           ? node.querySelector(NOTABLE_MUTATION_SELECTOR)
           : node;
-    const text = cleanText(el.innerText || el.textContent || "", 100);
+    const text = isSensitiveMutationTarget(el)
+      ? "[REDACTED]"
+      : cleanText(el.innerText || el.textContent || "", 100);
     if (!text) return;
     mutationSummary.notable.push({
       tag: el.tagName.toLowerCase(),
@@ -917,7 +958,11 @@
     if (alreadyRecorded) return;
 
     const visible = isElementVisible(el);
-    const text = visible ? cleanText(el.innerText || el.textContent || "", 100) : "";
+    const text = visible
+      ? isSensitiveMutationTarget(el)
+        ? "[REDACTED]"
+        : cleanText(el.innerText || el.textContent || "", 100)
+      : "";
     mutationSummary.notable.push({
       tag,
       role: el.getAttribute("role") || "",
@@ -933,7 +978,9 @@
     const el = node && node.nodeType === 1 ? node : node && node.parentElement;
     if (!el || el.nodeType !== 1 || mutationSummary.notable.length >= 5) return;
     if (!isElementVisible(el)) return;
-    const text = cleanText(el.innerText || el.textContent || "", 100);
+    const text = isSensitiveMutationTarget(el)
+      ? "[REDACTED]"
+      : cleanText(el.innerText || el.textContent || "", 100);
     if (!text) return;
     const tag = el.tagName.toLowerCase();
     const id = el.id || "";

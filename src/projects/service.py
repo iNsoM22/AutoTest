@@ -21,6 +21,7 @@ from src.projects.models import (
     SessionStatus,
 )
 from src.projects.repository import ProjectRepository, SessionRepository
+from src.recording.redaction import redact_url
 from src.storage.artifacts import ArtifactManager
 
 logger = logging.getLogger(__name__)
@@ -250,12 +251,13 @@ class SessionService:
         title: str = "",
     ) -> BrowserPageRecord:
         self.get_session(session_id)
+        safe_url = redact_url(url) if url else ""
         record = BrowserPageRecord(
             id=page_id,
             session_id=session_id,
             tab_index=tab_index,
-            initial_url=url,
-            last_url=url,
+            initial_url=safe_url,
+            last_url=safe_url,
             title=title,
             opened_at=_utc_now(),
         )
@@ -268,7 +270,8 @@ class SessionService:
         url: str | None = None,
         title: str | None = None,
     ) -> BrowserPageRecord | None:
-        return self._sessions.update_page(page_id, last_url=url, title=title)
+        safe_url = redact_url(url) if url is not None else None
+        return self._sessions.update_page(page_id, last_url=safe_url, title=title)
 
     def close_page(self, page_id: str) -> BrowserPageRecord | None:
         return self._sessions.update_page(page_id, closed_at=_utc_now())
