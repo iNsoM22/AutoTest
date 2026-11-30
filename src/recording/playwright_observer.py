@@ -146,6 +146,7 @@ class PlaywrightObserver:
                 location = {
                     "location_url": raw_loc.get("url", ""),
                     "line_number": raw_loc.get("lineNumber", 0),
+                    "column_number": raw_loc.get("columnNumber", 0),
                 }
 
         self._collector.record(
@@ -160,12 +161,18 @@ class PlaywrightObserver:
         )
 
     def _on_page_error(self, page_id: str, error: Exception) -> None:
+        err_name = str(getattr(error, "name", "") or type(error).__name__)
+        err_message = str(getattr(error, "message", "") or str(error))
+        err_stack = str(getattr(error, "stack", "") or "")
+        payload: dict[str, Any] = {
+            "name": err_name,
+            "message": err_message,
+        }
+        if err_stack:
+            payload["stack"] = err_stack
         self._collector.record(
             event_type=EventType.PAGE_ERROR,
             source=EventSource.PLAYWRIGHT,
             page_id=page_id,
-            payload={
-                "name": type(error).__name__,
-                "message": str(error),
-            },
+            payload=payload,
         )
