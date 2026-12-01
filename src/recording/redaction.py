@@ -59,9 +59,11 @@ _BASIC_AUTH_PATTERN = re.compile(
     r"\b((?i:Basic))\s+(?:(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{8,}|"
     r"(?=[A-Za-z][A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{12,})"
 )
-_JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_JWT_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"
+)
 _API_KEY_PATTERN = re.compile(
-    r"\b(?:"
+    r"(?<![A-Za-z0-9-])(?:"
     r"sk-[A-Za-z0-9_-]{16,}|"
     r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|"
     r"gh[pousr]_[A-Za-z0-9]{20,}|"
@@ -69,7 +71,7 @@ _API_KEY_PATTERN = re.compile(
     r"xox[baprs]-[A-Za-z0-9-]{10,}|"
     r"AIza[0-9A-Za-z_-]{35}|"
     r"(?:AKIA|ASIA)[0-9A-Z]{16}"
-    r")\b"
+    r")(?![A-Za-z0-9_-])"
 )
 _PRIVATE_KEY_BLOCK_PATTERN = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
@@ -140,7 +142,7 @@ def _redact_fragment(fragment: str, *, _depth: int = 0) -> str:
             f"{_redact_string_impl(prefix, _depth=_depth)}?"
             f"{_redact_query_string(frag_query, _depth=_depth)}"
         )
-    if "=" in fragment:
+    if "=" in fragment and not fragment.startswith("/"):
         pairs = parse_qsl(fragment, keep_blank_values=True)
         if pairs:
             redacted_pairs = [
@@ -159,8 +161,11 @@ def _redact_fragment(fragment: str, *, _depth: int = 0) -> str:
 def _redact_url_impl(url: str, *, _depth: int = 0) -> str:
     if not url:
         return url
-    if url.strip().lower().startswith(("about:", "data:", "javascript:")):
+    lowered = url.strip().lower()
+    if lowered.startswith("about:"):
         return url
+    if lowered.startswith(("data:", "javascript:")):
+        return _redact_string_impl(url, _depth=_depth + 1)
 
     try:
         parts = urlsplit(url)
