@@ -72,10 +72,19 @@
     if (!el || el.nodeType !== 1) return "";
     const labelledBy = el.getAttribute("aria-labelledby");
     if (labelledBy) {
+      const root =
+        typeof el.getRootNode === "function" ? el.getRootNode() : document;
       const parts = labelledBy
         .split(/\s+/)
         .map((id) => {
-          const node = id ? document.getElementById(id) : null;
+          if (!id) return "";
+          let node = null;
+          if (root && typeof root.getElementById === "function") {
+            node = root.getElementById(id);
+          }
+          if (!node) {
+            node = document.getElementById(id);
+          }
           return node ? cleanText(node.innerText || node.textContent || "") : "";
         })
         .filter(Boolean);
@@ -289,7 +298,8 @@
     if (!pendingInput) return;
     const item = pendingInput;
     pendingInput = null;
-    send("input", item.target, item.payload);
+    const debounceMs = Math.min(5000, Math.max(0, Date.now() - (item.startedAt || Date.now())));
+    send("input", item.target, { ...item.payload, debounce_ms: debounceMs });
   }
 
   // --- Debounced scroll (window + scrollable containers) & wheel fallback ---
@@ -326,6 +336,7 @@
       client_width: item.clientWidth,
       client_height: item.clientHeight,
       is_trusted: item.isTrusted,
+      debounce_ms: Math.min(5000, Math.max(0, Date.now() - (item.startedAt || Date.now()))),
     });
   }
 
@@ -350,6 +361,7 @@
       target_kind: item.targetKind,
       scroll_kind: "wheel",
       is_trusted: item.isTrusted,
+      debounce_ms: Math.min(5000, Math.max(0, Date.now() - (item.startedAt || Date.now()))),
     });
   }
 
@@ -373,7 +385,8 @@
     "scroll",
     (event) => {
       lastNativeScrollAt = Date.now();
-      const rawTarget = event.target;
+      const path = typeof event.composedPath === "function" ? event.composedPath() : null;
+      const rawTarget = path && path.length > 0 ? path[0] : event.target;
       const isWin = isWindowScrollTarget(rawTarget);
       const key = isWin ? window : rawTarget;
 
@@ -446,6 +459,7 @@
           clientWidth,
           clientHeight,
           isTrusted: Boolean(event.isTrusted),
+          startedAt: Date.now(),
         };
       }
 
@@ -513,7 +527,9 @@
       if (pendingInput && pendingInput.el !== el) {
         flushPendingInput();
       }
-      pendingInput = { el, target, payload };
+      const startedAt =
+        pendingInput && pendingInput.el === el ? pendingInput.startedAt : Date.now();
+      pendingInput = { el, target, payload, startedAt };
       if (pendingInputTimer !== null) clearTimeout(pendingInputTimer);
       pendingInputTimer = setTimeout(flushPendingInput, 250);
     },
@@ -823,7 +839,7 @@
         hoverTimer = null;
         pendingHoverEl = null;
         lastHovered = el;
-        send("hover", extractTarget(el), { x, y, is_trusted: isTrusted });
+        send("hover", extractTarget(el), { x, y, is_trusted: isTrusted, debounce_ms: 250 });
       }, 250);
     },
     true
@@ -851,10 +867,42 @@
     true
   );
 
-  // --- SPA back/forward, hash navigation & tab focus ---
+  // --- SPA back/forward, hash navigation & tab focus (top-level frame only) ---
   let lastSpaUrl = window.location ? window.location.href : "";
 
+  function isTopFrame() {
+    try {
+      return window === window.top;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  if (isTopFrame() && window.history) {
+    try {
+      const origPushState = window.history.pushState;
+      const origReplaceState = window.history.replaceState;
+      if (typeof origPushState === "function") {
+        window.history.pushState = function (...args) {
+          const res = origPushState.apply(this, args);
+          if (window.location) lastSpaUrl = window.location.href;
+          return res;
+        };
+      }
+      if (typeof origReplaceState === "function") {
+        window.history.replaceState = function (...args) {
+          const res = origReplaceState.apply(this, args);
+          if (window.location) lastSpaUrl = window.location.href;
+          return res;
+        };
+      }
+    } catch (_) {
+      // Ignore read-only history properties.
+    }
+  }
+
   function emitSpaNavigation(navType) {
+    if (!isTopFrame()) return;
     const url = window.location ? window.location.href : "";
     if (!url || url === lastSpaUrl) return;
     lastSpaUrl = url;
@@ -881,6 +929,7 @@
       flushAllPending();
     } else if (wasHidden) {
       wasHidden = false;
+      if (!isTopFrame()) return;
       send("navigation", { tag: "window" }, {
         url: window.location ? window.location.href : "",
         title: document.title || "",
