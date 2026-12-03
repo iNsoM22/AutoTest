@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -68,6 +68,28 @@ def _ms_between(start: datetime, end: datetime) -> float:
 
 def _merge_ids(existing: list[str], extra: Sequence[str]) -> list[str]:
     return dedupe_preserve([*existing, *extra])
+
+
+def _frame_key(payload: dict[str, Any]) -> tuple[bool, str, str]:
+    is_main = payload.get("is_main_frame") is not False
+    if is_main:
+        return (True, "", "")
+    return (
+        False,
+        str(payload.get("frame_name", "") or ""),
+        str(payload.get("frame_url", "") or ""),
+    )
+
+
+def _effective_started_at(event: RawEvent) -> datetime:
+    raw_debounce = event.payload.get("debounce_ms")
+    if raw_debounce is None:
+        return event.timestamp
+    try:
+        debounce_ms = max(0, min(5000, int(raw_debounce)))
+    except (ValueError, TypeError):
+        return event.timestamp
+    return event.timestamp - timedelta(milliseconds=debounce_ms)
 
 
 def _target_key(target: dict[str, Any]) -> tuple[str, str, str, str, str]:
@@ -232,8 +254,9 @@ class ProcessingEngine:
         notable_mutations_by_page: dict[str | None, list[datetime]],
         window_ms: int,
     ) -> bool:
+        start_ts = _effective_started_at(event)
         for ts in notable_mutations_by_page.get(event.page_id, []):
-            delta = _ms_between(event.timestamp, ts)
+            delta = _ms_between(start_ts, ts)
             if 0.0 <= delta <= window_ms:
                 return True
         return False
@@ -485,6 +508,8 @@ class ProcessingEngine:
             return
 
         if etype == EventType.NAVIGATION:
+            if event.payload.get("is_main_frame") is False:
+                return
             url = str(event.payload.get("url", ""))
             nav_type = str(event.payload.get("navigation_type", "navigate"))
             if not url or url == "about:blank" or nav_type == "tab_switch":
@@ -505,7 +530,7 @@ class ProcessingEngine:
 
             # If navigation immediately follows a trigger action on the same page, treat as outcome
             if (
-                nav_type != "reload"
+                nav_type not in ("reload", "back_forward")
                 and last is not None
                 and last.page_id == event.page_id
                 and last.action_type in _NAV_TRIGGER_ACTIONS
@@ -554,6 +579,7 @@ class ProcessingEngine:
                 last is not None
                 and last.page_id == event.page_id
                 and last.action_type == ProcessedActionType.FILL
+                and _frame_key(last.payload) == _frame_key(event.payload)
                 and _target_key(last.target) == _target_key(event.target)
                 and _ms_between(last.ended_at, event.timestamp)
                 <= self._config.input_merge_window_ms
@@ -640,6 +666,7 @@ class ProcessingEngine:
                 last is not None
                 and last.page_id == event.page_id
                 and last.action_type == ProcessedActionType.FILL
+                and _frame_key(last.payload) == _frame_key(event.payload)
                 and _target_key(last.target) == _target_key(event.target)
             ):
                 if (
@@ -751,6 +778,7 @@ class ProcessingEngine:
                 last is not None
                 and last.page_id == event.page_id
                 and last.action_type == ProcessedActionType.SCROLL
+                and _frame_key(last.payload) == _frame_key(event.payload)
                 and _target_key(last.target) == _target_key(event.target)
                 and str(last.payload.get("scroll_kind", "scroll") or "scroll") == scroll_kind
                 and _ms_between(last.ended_at, event.timestamp)
@@ -772,6 +800,7 @@ class ProcessingEngine:
 
     @staticmethod
     def _make_action(event: RawEvent, action_type: ProcessedActionType) -> ProcessedEvent:
+        started_at = _effective_started_at(event)
         return ProcessedEvent(
             project_id=event.project_id,
             session_id=event.session_id,
@@ -783,7 +812,7 @@ class ProcessingEngine:
             payload=dict(event.payload),
             outcomes=[],
             raw_event_ids=[event.id],
-            started_at=event.timestamp,
+            started_at=started_at,
             ended_at=event.timestamp,
         )
 
