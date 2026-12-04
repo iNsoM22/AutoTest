@@ -29,7 +29,11 @@ _USER_ACTION_TYPES = frozenset(
 def _url_path(url: str) -> str:
     if not url:
         return ""
-    return urlsplit(url).path or "/"
+    parsed = urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.fragment:
+        return f"{path}#{parsed.fragment}"
+    return path
 
 
 def _nav_outcome_path(event: ProcessedEvent) -> str:
