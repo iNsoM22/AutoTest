@@ -10,15 +10,23 @@ from contextlib import suppress
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from playwright.sync_api import (
+    ConsoleMessage,
+    Frame,
+    Locator,
+    Page,
+    Request,
+    Response,
+    sync_playwright,
+)
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Frame, Locator, Page, sync_playwright
 from pydantic import BaseModel, Field
 
 from src.definitions.models import SelectorCandidate, SelectorStrategy
 from src.definitions.selectors import build_selector_candidates
 from src.generator.pytest_generator import _normalize_playwright_key
 from src.processing.models import ProcessedActionType, ProcessedEvent
-from src.recording.redaction import REDACTED_VALUE
+from src.recording.redaction import REDACTED_VALUE, redact_string, redact_url
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +53,9 @@ class ReproductionStepResult(BaseModel):
     status: str  # "passed" | "failed" | "skipped"
     error_message: str = ""
     duration_ms: int = 0
+    console_errors: list[str] = Field(default_factory=list)
+    page_errors: list[str] = Field(default_factory=list)
+    network_errors: list[str] = Field(default_factory=list)
 
 
 class ReproductionSummary(BaseModel):
@@ -57,6 +68,9 @@ class ReproductionSummary(BaseModel):
     skipped_steps: int = 0
     cancelled: bool = False
     steps: list[ReproductionStepResult] = Field(default_factory=list)
+    console_errors: list[str] = Field(default_factory=list)
+    page_errors: list[str] = Field(default_factory=list)
+    network_errors: list[str] = Field(default_factory=list)
 
 
 StepCallback = Callable[[ReproductionStepResult], None]
@@ -98,8 +112,60 @@ class ProcessedRecordingReproducer:
                 unclaimed_popups: list[Page] = []
                 managed_pages: set[int] = {id(initial_page)}
                 creating_tab = [False]
+                observed_pages: set[int] = set()
+                step_console_errors: list[str] = []
+                step_page_errors: list[str] = []
+                step_network_errors: list[str] = []
+
+                def _attach_diagnostics(target_page: Page) -> None:
+                    pid = id(target_page)
+                    if pid in observed_pages:
+                        return
+                    observed_pages.add(pid)
+
+                    def _on_console(msg: ConsoleMessage) -> None:
+                        with suppress(PlaywrightError):
+                            if msg.type == "error":
+                                text = redact_string(msg.text)
+                                step_console_errors.append(text)
+                                summary.console_errors.append(text)
+
+                    def _on_pageerror(err: Exception) -> None:
+                        err_name = str(getattr(err, "name", "") or type(err).__name__)
+                        err_msg = str(getattr(err, "message", "") or str(err))
+                        err_stack = str(getattr(err, "stack", "") or "")
+                        entry = f"{err_name}: {err_msg}"
+                        if err_stack:
+                            entry = f"{entry}\n{err_stack}"
+                        clean = redact_string(entry)
+                        step_page_errors.append(clean)
+                        summary.page_errors.append(clean)
+
+                    def _on_response(resp: Response) -> None:
+                        with suppress(PlaywrightError):
+                            if resp.status >= 400:
+                                entry = (
+                                    f"{resp.request.method} {resp.status} {redact_url(resp.url)}"
+                                )
+                                step_network_errors.append(entry)
+                                summary.network_errors.append(entry)
+
+                    def _on_requestfailed(req: Request) -> None:
+                        with suppress(PlaywrightError):
+                            failure = req.failure or "failed"
+                            entry = f"FAILED {req.method} {redact_url(req.url)} ({failure})"
+                            step_network_errors.append(entry)
+                            summary.network_errors.append(entry)
+
+                    target_page.on("console", _on_console)
+                    target_page.on("pageerror", _on_pageerror)
+                    target_page.on("response", _on_response)
+                    target_page.on("requestfailed", _on_requestfailed)
+
+                _attach_diagnostics(initial_page)
 
                 def _on_context_page(new_page: Page) -> None:
+                    _attach_diagnostics(new_page)
                     if not creating_tab[0] and id(new_page) not in managed_pages:
                         unclaimed_popups.append(new_page)
 
@@ -133,6 +199,9 @@ class ProcessedRecordingReproducer:
                                 current_page.bring_to_front()
 
                     t0 = time.monotonic()
+                    step_console_errors.clear()
+                    step_page_errors.clear()
+                    step_network_errors.clear()
                     step_res: ReproductionStepResult
                     try:
                         status, note, current_page = self._replay_step(
@@ -144,6 +213,7 @@ class ProcessedRecordingReproducer:
                             creating_tab,
                             ev,
                             step_timeout_ms,
+                            cancel_event=cancel_event,
                         )
                         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
                         step_res = ReproductionStepResult(
@@ -153,6 +223,9 @@ class ProcessedRecordingReproducer:
                             status=status,
                             error_message=note,
                             duration_ms=dur_ms,
+                            console_errors=list(step_console_errors),
+                            page_errors=list(step_page_errors),
+                            network_errors=list(step_network_errors),
                         )
                     except Exception as exc:
                         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
@@ -163,6 +236,9 @@ class ProcessedRecordingReproducer:
                             status="failed",
                             error_message=str(exc),
                             duration_ms=dur_ms,
+                            console_errors=list(step_console_errors),
+                            page_errors=list(step_page_errors),
+                            network_errors=list(step_network_errors),
                         )
 
                     summary.steps.append(step_res)
@@ -176,11 +252,7 @@ class ProcessedRecordingReproducer:
                     if on_step is not None:
                         on_step(step_res)
 
-                if (
-                    not headless
-                    and hold_open_ms > 0
-                    and (cancel_event is None or not cancel_event.is_set())
-                ):
+                if hold_open_ms > 0 and (cancel_event is None or not cancel_event.is_set()):
                     with suppress(PlaywrightError):
                         current_page.wait_for_timeout(hold_open_ms)
                 with suppress(PlaywrightError):
@@ -201,6 +273,8 @@ class ProcessedRecordingReproducer:
         creating_tab: list[bool],
         event: ProcessedEvent,
         timeout_ms: int,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, str, Page]:
         action = event.action_type
         payload = event.payload
@@ -243,12 +317,10 @@ class ProcessedRecordingReproducer:
             if event.page_id:
                 pages_by_id[event.page_id] = new_page
             target_url = str(payload.get("url", "") or "").strip()
-            if (
-                not opened_via_popup
-                and target_url
-                and target_url != "about:blank"
-                and new_page.url != target_url
-            ):
+            if opened_via_popup:
+                with suppress(PlaywrightError):
+                    new_page.wait_for_load_state("domcontentloaded", timeout=min(timeout_ms, 5000))
+            elif target_url and target_url != "about:blank" and new_page.url != target_url:
                 new_page.goto(target_url, wait_until="domcontentloaded")
             with suppress(PlaywrightError):
                 new_page.bring_to_front()
@@ -276,14 +348,20 @@ class ProcessedRecordingReproducer:
                 return "passed", "", next_page
             return "skipped", "Cannot close the last open tab.", page
 
-        scope = self._resolve_scope(page, payload)
+        scope = self._resolve_scope(page, payload, timeout_ms=timeout_ms, cancel_event=cancel_event)
 
         if action == ProcessedActionType.SCROLL:
             return self._replay_scroll(page, scope, event, timeout_ms)
 
         if action == ProcessedActionType.PRESS_KEY:
             raw_key = str(payload.get("key", "") or "")
-            if raw_key in _REDACTED_MARKERS or REDACTED_VALUE in raw_key:
+            raw_val = str(payload.get("value", "") or "")
+            if (
+                raw_key in _REDACTED_MARKERS
+                or REDACTED_VALUE in raw_key
+                or raw_val in _REDACTED_MARKERS
+                or REDACTED_VALUE in raw_val
+            ):
                 return "skipped", "Skipped redacted keystroke.", page
             key = self._build_key_combo(payload)
             if not key:
@@ -317,7 +395,8 @@ class ProcessedRecordingReproducer:
                 locator.click(button=btn)
                 return "passed", "", page
             if "x" in payload and "y" in payload:
-                page.mouse.click(float(payload["x"]), float(payload["y"]), button=btn)
+                ox, oy = self._frame_offset(scope)
+                page.mouse.click(float(payload["x"]) + ox, float(payload["y"]) + oy, button=btn)
                 return "passed", "", page
             return "skipped", "No resolvable selector for click target.", page
 
@@ -328,7 +407,8 @@ class ProcessedRecordingReproducer:
                 locator.dblclick()
                 return "passed", "", page
             if "x" in payload and "y" in payload:
-                page.mouse.dblclick(float(payload["x"]), float(payload["y"]))
+                ox, oy = self._frame_offset(scope)
+                page.mouse.dblclick(float(payload["x"]) + ox, float(payload["y"]) + oy)
                 return "passed", "", page
             return "skipped", "No resolvable selector for double-click target.", page
 
@@ -339,7 +419,8 @@ class ProcessedRecordingReproducer:
                 locator.click(button="right")
                 return "passed", "", page
             if "x" in payload and "y" in payload:
-                page.mouse.click(float(payload["x"]), float(payload["y"]), button="right")
+                ox, oy = self._frame_offset(scope)
+                page.mouse.click(float(payload["x"]) + ox, float(payload["y"]) + oy, button="right")
                 return "passed", "", page
             return "skipped", "No resolvable selector for right-click target.", page
 
@@ -427,7 +508,8 @@ class ProcessedRecordingReproducer:
                             moved = True
             if not moved and "x" in payload and "y" in payload:
                 with suppress(ValueError, TypeError):
-                    page.mouse.move(float(payload["x"]), float(payload["y"]))
+                    ox, oy = self._frame_offset(scope)
+                    page.mouse.move(float(payload["x"]) + ox, float(payload["y"]) + oy)
             page.mouse.wheel(dx, dy)
             return "passed", "", page
 
@@ -512,17 +594,22 @@ class ProcessedRecordingReproducer:
 
         if start_pt is None and "start_x" in payload and "start_y" in payload:
             with suppress(ValueError, TypeError):
-                start_pt = (float(payload["start_x"]), float(payload["start_y"]))
+                ox, oy = self._frame_offset(scope)
+                start_pt = (float(payload["start_x"]) + ox, float(payload["start_y"]) + oy)
 
         if end_pt is None and "end_x" in payload and "end_y" in payload:
             with suppress(ValueError, TypeError):
-                end_pt = (float(payload["end_x"]), float(payload["end_y"]))
+                ox, oy = self._frame_offset(scope)
+                end_pt = (float(payload["end_x"]) + ox, float(payload["end_y"]) + oy)
 
         if start_pt is not None and end_pt is not None:
             page.mouse.move(start_pt[0], start_pt[1])
             page.mouse.down()
-            page.mouse.move(end_pt[0], end_pt[1], steps=12)
-            page.mouse.up()
+            try:
+                page.mouse.move(end_pt[0], end_pt[1], steps=12)
+            finally:
+                with suppress(PlaywrightError):
+                    page.mouse.up()
             return "passed", "", page
 
         if source_loc is not None and drop_loc is not None:
@@ -565,8 +652,21 @@ class ProcessedRecordingReproducer:
         return "passed", "", page
 
     @staticmethod
+    def _frame_offset(scope: Page | Frame) -> tuple[float, float]:
+        if isinstance(scope, Frame) and scope.parent_frame is not None:
+            with suppress(PlaywrightError):
+                box = scope.frame_element().bounding_box()
+                if box is not None:
+                    return (float(box["x"]), float(box["y"]))
+        return (0.0, 0.0)
+
+    @staticmethod
     def _build_key_combo(payload: dict[str, Any]) -> str:
-        raw_key = str(payload.get("key", "") or payload.get("value", "") or "").strip()
+        raw_val = payload.get("key")
+        if raw_val in (None, ""):
+            raw_val = payload.get("value")
+        raw_str = str(raw_val or "")
+        raw_key = "Space" if raw_str == " " else raw_str.strip()
         if not raw_key:
             return ""
         mods = [
@@ -578,19 +678,31 @@ class ProcessedRecordingReproducer:
         return _normalize_playwright_key(combo)
 
     @staticmethod
-    def _resolve_scope(page: Page, payload: dict[str, Any]) -> Page | Frame:
+    def _resolve_scope(
+        page: Page,
+        payload: dict[str, Any],
+        *,
+        timeout_ms: int = 3000,
+        cancel_event: threading.Event | None = None,
+    ) -> Page | Frame:
         if payload.get("is_main_frame") is not False:
             return page
         frame_name = str(payload.get("frame_name", "") or "").strip()
         frame_url = str(payload.get("frame_url", "") or payload.get("url", "") or "").strip()
-        target_path = urlsplit(frame_url).path if frame_url else ""
+        target_path = ""
+        if frame_url:
+            with suppress(ValueError):
+                target_path = urlsplit(frame_url).path
 
-        deadline = time.monotonic() + 3.0
+        wait_sec = min(3.0, max(0.2, timeout_ms / 1000.0))
+        deadline = time.monotonic() + wait_sec
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             subframes = [f for f in page.frames if f != page.main_frame]
             if frame_name:
                 for frame in subframes:
-                    if frame.name == frame_name and frame.url not in ("", "about:blank"):
+                    if frame.name == frame_name:
                         return frame
             if frame_url:
                 for frame in subframes:
@@ -598,8 +710,9 @@ class ProcessedRecordingReproducer:
                         return frame
                 if target_path:
                     for frame in subframes:
-                        if urlsplit(frame.url).path == target_path:
-                            return frame
+                        with suppress(ValueError):
+                            if urlsplit(frame.url).path == target_path:
+                                return frame
             if time.monotonic() >= deadline:
                 break
             with suppress(PlaywrightError):
@@ -640,7 +753,8 @@ class ProcessedRecordingReproducer:
             return present_fallback
 
         # Pass 3: Fall back to primary candidate so Playwright auto-waiting handles dynamic UI.
-        return _locator_from_candidate(scope, candidates[0])
+        primary_loc = _locator_from_candidate(scope, candidates[0])
+        return primary_loc.first if primary_loc is not None else None
 
 
 def _locator_from_candidate(
