@@ -101,6 +101,7 @@ def create_app_context(settings: AppSettings | None = None) -> AppContext:
         session_repo,
         processed_event_repo,
         scenario_repo,
+        event_repo=event_repo,
     )
     execution_repo = ExecutionRepository(database)
     execution_service = ExecutionService(
