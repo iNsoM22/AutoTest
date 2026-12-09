@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import suppress
 from pathlib import Path
 
@@ -30,7 +31,12 @@ from PySide6.QtWidgets import (
 )
 
 from src.browser.reproducer import ReproductionStepResult, ReproductionSummary
-from src.export import RecordingBundleError, RecordingBundleService, export_recording_pdf
+from src.export import (
+    RecordingBundleError,
+    RecordingBundleService,
+    export_recording_markdown,
+    export_recording_pdf,
+)
 from src.processing import CorrelatedOutcome, ProcessedEvent, ProcessingResult
 from src.projects import SessionService
 from src.scenarios import Scenario, ScenarioError, ScenarioService
@@ -177,9 +183,13 @@ class ReviewWidget(QWidget):
         self.export_json_btn.setIcon(make_icon("export", TOKENS.text_primary, 14))
         self.export_json_btn.clicked.connect(self._on_export_json)
 
-        self.export_pdf_btn = QPushButton("Export PDF", self)
+        self.export_pdf_btn = QPushButton("Bug Report (PDF)", self)
         self.export_pdf_btn.setIcon(make_icon("export", TOKENS.text_primary, 14))
         self.export_pdf_btn.clicked.connect(self._on_export_pdf)
+
+        self.export_md_btn = QPushButton("Bug Report (MD)", self)
+        self.export_md_btn.setIcon(make_icon("export", TOKENS.text_primary, 14))
+        self.export_md_btn.clicked.connect(self._on_export_markdown)
 
         self.show_all_steps_btn = QPushButton("Show All Steps", self)
         self.show_all_steps_btn.setCheckable(True)
@@ -190,6 +200,7 @@ class ReviewWidget(QWidget):
         utility_row.addWidget(make_vseparator(self))
         utility_row.addWidget(self.export_json_btn)
         utility_row.addWidget(self.export_pdf_btn)
+        utility_row.addWidget(self.export_md_btn)
         utility_row.addStretch(1)
         utility_row.addWidget(self.show_all_steps_btn)
 
@@ -721,10 +732,16 @@ class ReviewWidget(QWidget):
         self._refresh_video_artifacts()
         self._update_controls()
 
+    @staticmethod
+    def _safe_filename(raw_name: str, fallback: str) -> str:
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", raw_name.strip())
+        cleaned = re.sub(r"\s+", "_", cleaned).strip("._-")
+        return cleaned or fallback
+
     def _on_export_json(self) -> None:
         if self._session_id is None or self._bundle_service is None:
             return
-        default_name = f"{(self._session_name or 'recording').replace(' ', '_')}.json"
+        default_name = f"{self._safe_filename(self._session_name or '', 'recording')}.json"
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Processed Recording (JSON)",
@@ -741,17 +758,20 @@ class ReviewWidget(QWidget):
         QMessageBox.information(
             self,
             "Recording Exported",
-            f"Exported {len(bundle.processed_events)} step(s) and "
-            f"{len(bundle.scenarios)} scenario(s) to:\n{file_path}",
+            f"Exported {len(bundle.processed_events)} step(s), "
+            f"{len(bundle.scenarios)} scenario(s), and "
+            f"{len(bundle.diagnostics)} diagnostic(s) to:\n{file_path}",
         )
 
     def _on_export_pdf(self) -> None:
         if self._session_id is None or self._bundle_service is None:
             return
-        default_name = f"{(self._session_name or 'recording_report').replace(' ', '_')}.pdf"
+        default_name = (
+            f"{self._safe_filename(self._session_name or '', 'bug_report')}_bug_report.pdf"
+        )
         file_path, _ = QFileDialog.getSaveFileName(
             self,
-            "Export Recording Report (PDF)",
+            "Export Bug & Reproduction Report (PDF)",
             default_name,
             "PDF Files (*.pdf);;All Files (*)",
         )
@@ -765,8 +785,36 @@ class ReviewWidget(QWidget):
             return
         QMessageBox.information(
             self,
-            "PDF Report Exported",
-            f"Saved professional report ({len(bundle.processed_events)} step(s)) to:\n{file_path}",
+            "Bug Report Exported (PDF)",
+            f"Saved bug & reproduction report ({len(bundle.processed_events)} step(s), "
+            f"{len(bundle.diagnostics)} diagnostic(s)) to:\n{file_path}",
+        )
+
+    def _on_export_markdown(self) -> None:
+        if self._session_id is None or self._bundle_service is None:
+            return
+        default_name = (
+            f"{self._safe_filename(self._session_name or '', 'bug_report')}_bug_report.md"
+        )
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Bug & Reproduction Report (Markdown)",
+            default_name,
+            "Markdown Files (*.md);;All Files (*)",
+        )
+        if not file_path:
+            return
+        try:
+            bundle = self._bundle_service.export_session(self._session_id)
+            export_recording_markdown(bundle, Path(file_path))
+        except (RecordingBundleError, OSError) as exc:
+            QMessageBox.warning(self, "Markdown Export Failed", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Bug Report Exported (Markdown)",
+            f"Saved Markdown bug & reproduction report ({len(bundle.processed_events)} step(s), "
+            f"{len(bundle.diagnostics)} diagnostic(s)) to:\n{file_path}",
         )
 
     def _on_toggle_reproduce(self) -> None:
@@ -828,22 +876,41 @@ class ReviewWidget(QWidget):
         self.processing_finished.emit()
         if isinstance(summary_obj, ReproductionSummary):
             status_word = "Cancelled" if summary_obj.cancelled else "Completed"
+            diag_count = (
+                len(summary_obj.page_errors)
+                + len(summary_obj.console_errors)
+                + len(summary_obj.network_errors)
+            )
+            diag_suffix = f" | {diag_count} error/log diagnostic(s)" if diag_count else ""
             self.summary_label.setText(
                 f"Reproduction {status_word}: {summary_obj.passed_steps} passed, "
                 f"{summary_obj.failed_steps} failed, {summary_obj.skipped_steps} skipped "
-                f"(of {summary_obj.total_steps} step(s))."
+                f"(of {summary_obj.total_steps} step(s)){diag_suffix}."
             )
-            if summary_obj.failed_steps > 0:
-                failed_lines = [
-                    f"Step {s.order_index} ({s.description}): {s.error_message}"
-                    for s in summary_obj.steps
-                    if s.status == "failed"
-                ]
+            if summary_obj.failed_steps > 0 or diag_count > 0:
+                detail_lines: list[str] = []
+                if summary_obj.failed_steps > 0:
+                    detail_lines.append("Failed Steps:")
+                    detail_lines.extend(
+                        f"  • Step {s.order_index} ({s.description}): {s.error_message}"
+                        for s in summary_obj.steps
+                        if s.status == "failed"
+                    )
+                if summary_obj.page_errors:
+                    detail_lines.append("Page Errors / Tracebacks:")
+                    detail_lines.extend(f"  • {err}" for err in summary_obj.page_errors[:3])
+                if summary_obj.console_errors:
+                    detail_lines.append("Console Errors:")
+                    detail_lines.extend(f"  • {err}" for err in summary_obj.console_errors[:3])
+                if summary_obj.network_errors:
+                    detail_lines.append("Network Errors:")
+                    detail_lines.extend(f"  • {err}" for err in summary_obj.network_errors[:3])
                 QMessageBox.warning(
                     self,
-                    "Reproduction Finished with Failures",
+                    "Reproduction Finished with Findings",
                     f"{summary_obj.passed_steps} passed, {summary_obj.failed_steps} failed, "
-                    f"{summary_obj.skipped_steps} skipped.\n\n" + "\n".join(failed_lines[:5]),
+                    f"{summary_obj.skipped_steps} skipped, {diag_count} diagnostic(s).\n\n"
+                    + "\n".join(detail_lines[:10]),
                 )
 
     def _on_repro_failed(self, error_message: str) -> None:
@@ -948,9 +1015,21 @@ class ReviewWidget(QWidget):
             self.export_pdf_btn,
             can_export,
             enabled_tip=(
-                "Generate a formatted A4 PDF report of this recording's steps and scenarios."
+                "Generate a formatted A4 PDF Bug & Reproduction Report with steps, "
+                "tracebacks, console errors, and network failures."
             ),
             disabled_tip=busy_tip if busy else "Process a session first to export a PDF report.",
+        )
+        set_button_state(
+            self.export_md_btn,
+            can_export,
+            enabled_tip=(
+                "Export a Markdown Bug & Reproduction Report with steps, tracebacks, "
+                "and diagnostics ready for GitHub/Jira."
+            ),
+            disabled_tip=(
+                busy_tip if busy else "Process a session first to export a Markdown report."
+            ),
         )
 
         set_button_state(
